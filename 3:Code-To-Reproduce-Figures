@@ -1436,986 +1436,1016 @@ text(
 ## Mu insertions
 ############################################################
 
-library(GenomicRanges)
-library(IRanges)
-
+#### plotting the distribution of signals +/- 4kb from genes
 
 ############################################################
-## PARAMETERS
-############################################################
-
-flank <- 4000
-
-## Resolution of upstream/downstream regions
-flank_bin <- 100
-
-## Number of bins used to normalize the gene body
-## 50 is plenty of resolution and is substantially faster
-## than 100 bins
-body_bins <- 50
-
-main_chr <- paste0("chr", 1:10)
-
-
-############################################################
-## GET GENES
-############################################################
-
-Genes <- B73Genome[
-  B73Genome$type == "gene" &
-    as.character(seqnames(B73Genome)) %in% main_chr &
-    as.character(strand(B73Genome)) %in% c("+", "-")
-]
-
-## Remove extremely short genes
-Genes <- Genes[
-  width(Genes) >= body_bins
-]
-
-
-############################################################
-## KEEP ONLY GENES WITH ENOUGH FLANKING SEQUENCE
+## GENERIC METAGENE RELATIVE DENSITY FUNCTION
 ##
-## These are the exact same genes that will be used for
-## both ATAC and Mu.
+## - 4 kb upstream
+## - 50 normalized gene-body bins
+## - 4 kb downstream
+## - 100 bp flank resolution
+## - Any number of signal tracks
+## - Mu insertions as an additional track
+## - No smoothing
 ############################################################
 
-valid_genes <- (
-  start(Genes) - flank >= 1 &
-    end(Genes) + flank <=
-    seqlengths(B73Genome)[
-      match(
-        as.character(seqnames(Genes)),
-        seqnames(B73Genome)
-      )
-    ]
-)
-
-## If seqlengths are not populated in B73Genome,
-## use the ATAC chromosome lengths instead.
-if(all(is.na(seqlengths(Genes)))) {
-  
-  valid_genes <- mapply(
-    function(chr, s, e) {
-      
-      chr %in% names(covL) &&
-        s - flank >= 1 &&
-        e + flank <= length(covL[[chr]])
-      
-    },
-    as.character(seqnames(Genes)),
-    start(Genes),
-    end(Genes)
-  )
-}
-
-Genes <- Genes[valid_genes]
-
-
-############################################################
-## CHECK NUMBER OF GENES
-############################################################
-
-cat(
-  "Genes used:",
-  length(Genes),
-  "\n"
-)
-
-
-############################################################
-## FAST ATAC METAGENE FUNCTION
-############################################################
-
-get_ATAC_metagene_fast <- function(
+plot_metagene_density <- function(
     Genes,
-    cov,
+    MuGR,
+    signals,
+    EffectiveGenomeSize,
     flank = 4000,
     flank_bin = 100,
-    body_bins = 50
+    body_bins = 50,
+    main_chr = paste0("chr", 1:10),
+    signal_cols = NULL,
+    mu_col = "black",
+    main = "Relative density across genes"
 ) {
+  
+  ##########################################################
+  ## PARAMETERS
+  ##########################################################
+  
   
   n_flank <- flank / flank_bin
   
-  n_total <- (
+  n_bins <- (
     2 * n_flank +
       body_bins
   )
+  # Restrict analysis to chromosomes 1–10
+  main_chr <- paste0("chr", 1:10)
   
-  sums <- numeric(n_total)
-  
-  n_genes_total <- 0
-  
-  
-  ##########################################################
-  ## PROCESS CHROMOSOMES
-  ##########################################################
-  
-  for(chr in main_chr) {
-    
-    if(!chr %in% names(cov))
-      next
-    
-    idx <- which(
-      as.character(seqnames(Genes)) == chr
-    )
-    
-    if(length(idx) == 0)
-      next
-    
-    g <- Genes[idx]
-    
-    strand_g <- as.character(
-      strand(g)
-    )
-    
-    atac <- cov[[chr]]
-    
-    ng <- length(g)
-    
-    gene_start <- start(g)
-    gene_end <- end(g)
-    
-    
-    ########################################################
-    ## PROCESS PLUS AND MINUS STRANDS
-    ########################################################
-    
-    for(s in c("+", "-")) {
-      
-      keep <- strand_g == s
-      
-      if(!any(keep))
-        next
-      
-      gs <- gene_start[keep]
-      ge <- gene_end[keep]
-      
-      ngs <- length(gs)
-      
-      
-      ######################################################
-      ## UPSTREAM
-      ######################################################
-      
-      ##
-      ## Build all upstream windows at once.
-      ##
-      
-      if(s == "+") {
-        
-        up_start <- outer(
-          gs,
-          seq(
-            -flank,
-            -flank_bin,
-            by = flank_bin
-          ),
-          "+"
-        )
-        
-      } else {
-        
-        up_start <- outer(
-          ge,
-          seq(
-            -flank,
-            -flank_bin,
-            by = flank_bin
-          ),
-          "+"
-        )
-        
-        ## For minus strand, reverse biological direction
-        up_start <- ge +
-          outer(
-            rep(1, ngs),
-            seq(
-              -flank,
-              -flank_bin,
-              by = flank_bin
-            ),
-            "+"
-          )
-      }
-      
-      up_end <- up_start +
-        flank_bin -
-        1
-      
-      
-      ## Convert to vectors
-      up_values <- viewMeans(
-        Views(
-          atac,
-          start = as.vector(up_start),
-          end = as.vector(up_end)
-        )
-      )
-      
-      up_values <- matrix(
-        up_values,
-        nrow = ngs,
-        ncol = n_flank
-      )
-      
-      
-      ######################################################
-      ## GENE BODY
-      ######################################################
-      
-      ## Fractional positions along each gene
-      
-      f1 <- (
-        0:(body_bins - 1)
-      ) / body_bins
-      
-      f2 <- (
-        1:body_bins
-      ) / body_bins
-      
-      
-      if(s == "+") {
-        
-        body_start <- outer(
-          gs,
-          f1,
-          function(x, f)
-            floor(
-              x +
-                (ge - x) * f
-            )
-        )
-        
-        body_end <- outer(
-          gs,
-          f2,
-          function(x, f)
-            floor(
-              x +
-                (ge - x) * f
-            ) - 1
-        )
-        
-      } else {
-        
-        ## Biological TSS -> TTS orientation
-        
-        body_start <- outer(
-          ge,
-          f2,
-          function(x, f)
-            floor(
-              x -
-                (x - gs) * f
-            ) + 1
-        )
-        
-        body_end <- outer(
-          ge,
-          f1,
-          function(x, f)
-            floor(
-              x -
-                (x - gs) * f
-            )
-        )
-      }
-      
-      
-      ## Prevent zero-width intervals
-      body_end <- pmax(
-        body_end,
-        body_start
-      )
-      
-      
-      body_values <- viewMeans(
-        Views(
-          atac,
-          start = as.vector(body_start),
-          end = as.vector(body_end)
-        )
-      )
-      
-      body_values <- matrix(
-        body_values,
-        nrow = ngs,
-        ncol = body_bins
-      )
-      
-      
-      ######################################################
-      ## DOWNSTREAM
-      ######################################################
-      
-      if(s == "+") {
-        
-        down_start <- outer(
-          ge,
-          seq(
-            1,
-            flank - flank_bin + 1,
-            by = flank_bin
-          ),
-          "+"
-        )
-        
-      } else {
-        
-        down_start <- outer(
-          gs,
-          seq(
-            1,
-            flank - flank_bin + 1,
-            by = flank_bin
-          ),
-          "-"
-        )
-      }
-      
-      if(s == "+") {
-        
-        down_start <- down_start
-        
-      } else {
-        
-        ## Convert to genomic coordinates
-        down_start <- gs -
-          outer(
-            rep(1, ngs),
-            seq(
-              flank_bin,
-              flank,
-              by = flank_bin
-            ),
-            "+"
-          ) +
-          1
-      }
-      
-      down_end <- down_start +
-        flank_bin -
-        1
-      
-      
-      down_values <- viewMeans(
-        Views(
-          atac,
-          start = as.vector(down_start),
-          end = as.vector(down_end)
-        )
-      )
-      
-      down_values <- matrix(
-        down_values,
-        nrow = ngs,
-        ncol = n_flank
-      )
-      
-      
-      ######################################################
-      ## REVERSE MINUS-STRAND FLANKS
-      ######################################################
-      
-      if(s == "-") {
-        
-        up_values <- up_values[
-          ,
-          n_flank:1,
-          drop = FALSE
-        ]
-        
-        down_values <- down_values[
-          ,
-          n_flank:1,
-          drop = FALSE
-        ]
-      }
-      
-      
-      ######################################################
-      ## COMBINE
-      ######################################################
-      
-      profile <- cbind(
-        up_values,
-        body_values,
-        down_values
-      )
-      
-      
-      ######################################################
-      ## AVERAGE ACROSS GENES
-      ######################################################
-      
-      sums <- sums +
-        colSums(
-          profile
-        )
-      
-      n_genes_total <-
-        n_genes_total +
-        ngs
-    }
-  }
-  
-  
-  ##########################################################
-  ## RETURN MEAN PROFILE
-  ##########################################################
-  
-  sums / n_genes_total
-}
-
-
-############################################################
-## LEAF ATAC
-############################################################
-
-cat(
-  "Calculating Leaf ATAC...\n"
-)
-
-Leaf_metagene <- get_ATAC_metagene_fast(
-  Genes = Genes,
-  cov = covL,
-  flank = flank,
-  flank_bin = flank_bin,
-  body_bins = body_bins
-)
-
-
-############################################################
-## ENDOSPERM ATAC
-############################################################
-
-cat(
-  "Calculating Endosperm ATAC...\n"
-)
-
-Endo_metagene <- get_ATAC_metagene_fast(
-  Genes = Genes,
-  cov = covE,
-  flank = flank,
-  flank_bin = flank_bin,
-  body_bins = body_bins
-)
-
-
-############################################################
-## MU INSERTION DATA
-############################################################
-
-MuGR <- GRanges(
-  seqnames = Locs$chr,
-  ranges = IRanges(
-    start = Locs$position,
-    end = Locs$position
-  )
-)
-
-MuGR <- MuGR[
-  as.character(seqnames(MuGR)) %in% main_chr
-]
-
-
-############################################################
-## ASSIGN MU INSERTIONS TO GENES
-############################################################
-
-cat(
-  "Assigning Mu insertions to genes...\n"
-)
-
-hits <- findOverlaps(
-  MuGR,
-  Genes,
-  ignore.strand = TRUE
-)
-
-Mu_gene <- MuGR[
-  queryHits(hits)
-]
-
-gene_idx <- subjectHits(hits)
-
-
-############################################################
-## GENE INFORMATION FOR EACH INSERTION
-############################################################
-
-gene_start <- start(
-  Genes[gene_idx]
-)
-
-gene_end <- end(
-  Genes[gene_idx]
-)
-
-gene_strand <- as.character(
-  strand(
-    Genes[gene_idx]
-  )
-)
-
-Mu_pos <- start(
-  Mu_gene
-)
-
-
-############################################################
-## RELATIVE DISTANCE FROM TSS
-############################################################
-
-relative_TSS <- ifelse(
-  gene_strand == "+",
-  Mu_pos - gene_start,
-  gene_end - Mu_pos
-)
-
-
-############################################################
-## RELATIVE DISTANCE FROM TTS
-############################################################
-
-relative_TTS <- ifelse(
-  gene_strand == "+",
-  Mu_pos - gene_end,
-  gene_start - Mu_pos
-)
-
-
-############################################################
-## GENE-BODY POSITION
-############################################################
-
-gene_length <- gene_end -
-  gene_start
-
-body_fraction <- ifelse(
-  gene_strand == "+",
-  (Mu_pos - gene_start) /
-    gene_length,
-  (gene_end - Mu_pos) /
-    gene_length
-)
-
-
-############################################################
-## MU FOLD ENRICHMENT PROFILE
-############################################################
-
-n_flank <- flank / flank_bin
-
-n_bins <- (
-  2 * n_flank +
-    body_bins
-)
-
-## Genome-wide Mu insertion density
-Mu_density <- length(MuGR) /
-  EffectiveGenomeSize
-
-
-## Store one FE profile per gene
-Mu_profiles <- matrix(
-  NA_real_,
-  nrow = length(Genes),
-  ncol = n_bins
-)
-
-
-############################################################
-## CALCULATE FE FOR EACH GENE
-############################################################
-
-for(i in seq_along(Genes)) {
-  
-  s <- as.character(
-    strand(Genes[i])
-  )
-  
-  if(s == "*" || is.na(s))
-    next
-  
-  gs <- start(Genes[i])
-  ge <- end(Genes[i])
-  
-  ## Mu insertions assigned to this gene
-  mu_i <- Mu_pos[
-    gene_idx == i
+  Genes <- Genes[
+    as.character(seqnames(Genes)) %in% main_chr
   ]
   
+  MuGR <- MuGR[
+    as.character(seqnames(MuGR)) %in% main_chr
+  ]
+  
+  # Restrict every signal track to the same chromosomes
+  signals <- lapply(signals, function(cov) {
+    cov[intersect(main_chr, names(cov))]
+  })
   
   ##########################################################
-  ## UPSTREAM
+  ## GENOME-WIDE MEAN FOR EACH SIGNAL
   ##########################################################
   
-  relative_TSS_i <- if(s == "+") {
-    mu_i - gs
-  } else {
-    ge - mu_i
+  get_genome_mean <- function(cov) {
+    
+    total_signal <- 0
+    
+    for(chr in main_chr) {
+      
+      if(!chr %in% names(cov))
+        next
+      
+      total_signal <-
+        total_signal +
+        sum(cov[[chr]], na.rm = TRUE)
+    }
+    
+    total_signal /
+      EffectiveGenomeSize
   }
   
-  up_idx <- (
-    relative_TSS_i >= -flank &
-      relative_TSS_i < 0
+  
+  ##########################################################
+  ## SIGNAL METAGENE
+  ##########################################################
+  
+  get_signal_metagene <- function(cov) {
+    
+    sums <- numeric(n_bins)
+    
+    n_genes_total <- 0
+    
+    
+    ########################################################
+    ## GENOME-WIDE MEAN
+    ########################################################
+    
+    genome_mean <-
+      get_genome_mean(cov)
+    
+    
+    ########################################################
+    ## PROCESS CHROMOSOMES
+    ########################################################
+    
+    for(chr in main_chr) {
+      
+      if(!chr %in% names(cov))
+        next
+      
+      idx <- which(
+        as.character(seqnames(Genes)) == chr
+      )
+      
+      if(length(idx) == 0)
+        next
+      
+      g <- Genes[idx]
+      
+      strand_g <- as.character(
+        strand(g)
+      )
+      
+      signal <- cov[[chr]]
+      
+      gene_start <- start(g)
+      gene_end <- end(g)
+      
+      
+      ######################################################
+      ## PROCESS PLUS AND MINUS STRANDS
+      ######################################################
+      
+      for(s in c("+", "-")) {
+        
+        keep <- strand_g == s
+        
+        if(!any(keep))
+          next
+        
+        gs <- gene_start[keep]
+        ge <- gene_end[keep]
+        
+        ngs <- length(gs)
+        
+        
+        ####################################################
+        ## UPSTREAM
+        ####################################################
+        
+        ## Biological upstream:
+        ##
+        ## + strand: genomic positions before TSS
+        ## - strand: genomic positions after TSS
+        ##
+        ## Bins are ordered from -4 kb toward the TSS.
+        
+        up_values <- matrix(
+          NA_real_,
+          nrow = ngs,
+          ncol = n_flank
+        )
+        
+        for(b in seq_len(n_flank)) {
+          
+          ## Relative position of the beginning
+          ## of this bin.
+          
+          r1 <- (
+            -flank +
+              (b - 1) * flank_bin
+          )
+          
+          r2 <- r1 +
+            flank_bin -
+            1
+          
+          if(s == "+") {
+            
+            up_start <- gs + r1
+            up_end <- gs + r2
+            
+          } else {
+            
+            ## Minus strand:
+            ## negative biological distance means
+            ## genomic positions AFTER the TSS.
+            
+            up_start <- ge - r2
+            up_end <- ge - r1
+          }
+          
+          up_values[, b] <-
+            viewMeans(
+              Views(
+                signal,
+                start = up_start,
+                end = up_end
+              )
+            )
+        }
+        
+        
+        ####################################################
+        ## GENE BODY
+        ####################################################
+        
+        f1 <- (
+          0:(body_bins - 1)
+        ) / body_bins
+        
+        f2 <- (
+          1:body_bins
+        ) / body_bins
+        
+        
+        if(s == "+") {
+          
+          body_start <- outer(
+            gs,
+            f1,
+            function(x, f)
+              floor(
+                x +
+                  (ge - x) * f
+              )
+          )
+          
+          body_end <- outer(
+            gs,
+            f2,
+            function(x, f)
+              floor(
+                x +
+                  (ge - x) * f
+              ) - 1
+          )
+          
+        } else {
+          
+          body_start <- outer(
+            ge,
+            f2,
+            function(x, f)
+              floor(
+                x -
+                  (x - gs) * f
+              ) + 1
+          )
+          
+          body_end <- outer(
+            ge,
+            f1,
+            function(x, f)
+              floor(
+                x -
+                  (x - gs) * f
+              )
+          )
+        }
+        
+        
+        body_end <- pmax(
+          body_end,
+          body_start
+        )
+        
+        
+        body_values <- matrix(
+          NA_real_,
+          nrow = ngs,
+          ncol = body_bins
+        )
+        
+        
+        for(b in seq_len(body_bins)) {
+          
+          body_values[, b] <-
+            viewMeans(
+              Views(
+                signal,
+                start = body_start[, b],
+                end = body_end[, b]
+              )
+            )
+        }
+        
+        
+        ####################################################
+        ## DOWNSTREAM
+        ####################################################
+        
+        ## Biological downstream:
+        ##
+        ## + strand: genomic positions after TTS
+        ## - strand: genomic positions before TTS
+        ##
+        ## Bins are ordered from TTS toward +4 kb.
+        
+        down_values <- matrix(
+          NA_real_,
+          nrow = ngs,
+          ncol = n_flank
+        )
+        
+        for(b in seq_len(n_flank)) {
+          
+          r1 <- (
+            (b - 1) * flank_bin
+          )
+          
+          r2 <- r1 +
+            flank_bin -
+            1
+          
+          if(s == "+") {
+            
+            down_start <- ge +
+              r1 +
+              1
+            
+            down_end <- ge +
+              r2 +
+              1
+            
+          } else {
+            
+            down_start <- gs -
+              r2 -
+              1
+            
+            down_end <- gs -
+              r1 -
+              1
+          }
+          
+          down_values[, b] <-
+            viewMeans(
+              Views(
+                signal,
+                start = down_start,
+                end = down_end
+              )
+            )
+        }
+        
+        
+        ####################################################
+        ## COMBINE
+        ####################################################
+        
+        profile <- cbind(
+          up_values,
+          body_values,
+          down_values
+        )
+        
+        
+        ####################################################
+        ## AVERAGE ACROSS GENES
+        ####################################################
+        
+        sums <- sums +
+          colSums(
+            profile,
+            na.rm = TRUE
+          )
+        
+        n_genes_total <-
+          n_genes_total +
+          ngs
+      }
+    }
+    
+    
+    ########################################################
+    ## MEAN SIGNAL ACROSS GENES
+    ########################################################
+    
+    profile <- sums /
+      n_genes_total
+    
+    
+    ########################################################
+    ## CONVERT TO RELATIVE DENSITY
+    ########################################################
+    
+    profile /
+      genome_mean
+  }
+  
+  
+  ############################################################
+  ## CALCULATE SIGNAL PROFILES
+  ############################################################
+  
+  profiles <- lapply(
+    signals,
+    get_signal_metagene
   )
   
-  up_counts <- integer(n_flank)
+  
+  ############################################################
+  ## MU INSERTION PROFILE
+  ############################################################
+  
+  Mu_density <-
+    length(MuGR) /
+    EffectiveGenomeSize
+  
+  
+  ## Store one profile per gene
+  Mu_profiles <- matrix(
+    NA_real_,
+    nrow = length(Genes),
+    ncol = n_bins
+  )
+  
+  
+  ############################################################
+  ## ASSIGN ALL MU INSERTIONS TO METAGENE BINS
+  ############################################################
+  
+  ## Expanded gene regions
+  ##
+  ## Importantly, these are used only to determine which
+  ## insertions fall within the ±4 kb region of each gene.
+  ##
+  ## We do NOT require the Mu insertion to overlap the gene.
+  
+  expanded_genes <- GRanges(
+    seqnames = seqnames(Genes),
+    ranges = IRanges(
+      start = start(Genes) - flank,
+      end = end(Genes) + flank
+    )
+  )
+  
+  
+  hits <- findOverlaps(
+    MuGR,
+    expanded_genes,
+    ignore.strand = TRUE
+  )
+  
+  
+  mu_pos <- start(
+    MuGR[
+      queryHits(hits)
+    ]
+  )
+  
+  gene_idx <- subjectHits(hits)
+  
+  
+  ############################################################
+  ## CALCULATE RELATIVE POSITIONS
+  ############################################################
+  
+  gene_start <- start(
+    Genes[gene_idx]
+  )
+  
+  gene_end <- end(
+    Genes[gene_idx]
+  )
+  
+  gene_strand <- as.character(
+    strand(
+      Genes[gene_idx]
+    )
+  )
+  
+  
+  ## Biological distance from TSS
+  relative_TSS <- ifelse(
+    gene_strand == "+",
+    mu_pos - gene_start,
+    gene_end - mu_pos
+  )
+  
+  
+  ## Biological distance from TTS
+  relative_TTS <- ifelse(
+    gene_strand == "+",
+    mu_pos - gene_end,
+    gene_start - mu_pos
+  )
+  
+  
+  ############################################################
+  ## BIN MU INSERTIONS
+  ############################################################
+  
+  bin_idx <- rep(
+    NA_integer_,
+    length(mu_pos)
+  )
+  
+  
+  ############################################################
+  ## UPSTREAM
+  ############################################################
+  
+  up_idx <- (
+    relative_TSS >= -flank &
+      relative_TSS < 0
+  )
   
   if(any(up_idx)) {
     
-    up_bins <- floor(
-      (
-        relative_TSS_i[up_idx] +
-          flank
-      ) / flank_bin
-    ) + 1
-    
-    up_bins <- pmin(
-      pmax(
-        up_bins,
-        1
-      ),
-      n_flank
-    )
-    
-    up_counts <- tabulate(
-      up_bins,
-      nbins = n_flank
-    )
+    bin_idx[up_idx] <-
+      floor(
+        (
+          relative_TSS[up_idx] +
+            flank
+        ) / flank_bin
+      ) + 1
   }
   
-  ## Expected insertions in each 100-bp flank bin
-  up_expected <- Mu_density *
-    flank_bin
   
-  up_FE <- up_counts /
-    up_expected
-  
-  
-  ##########################################################
+  ############################################################
   ## GENE BODY
-  ##########################################################
+  ############################################################
   
-  gene_length <- ge - gs
+  gene_length <- (
+    gene_end -
+      gene_start
+  )
   
-  body_fraction <- if(s == "+") {
-    (mu_i - gs) /
+  body_fraction <- ifelse(
+    gene_strand == "+",
+    (
+      mu_pos -
+        gene_start
+    ) /
+      gene_length,
+    (
+      gene_end -
+        mu_pos
+    ) /
       gene_length
-  } else {
-    (ge - mu_i) /
-      gene_length
-  }
+  )
+  
   
   body_idx <- (
     body_fraction >= 0 &
       body_fraction <= 1
   )
   
-  body_counts <- integer(body_bins)
-  
   if(any(body_idx)) {
     
-    body_bins_idx <- pmin(
-      floor(
-        body_fraction[body_idx] *
-          body_bins
-      ) + 1,
-      body_bins
-    )
-    
-    body_counts <- tabulate(
-      body_bins_idx,
-      nbins = body_bins
-    )
+    bin_idx[body_idx] <-
+      n_flank +
+      pmin(
+        floor(
+          body_fraction[body_idx] *
+            body_bins
+        ) + 1,
+        body_bins
+      )
   }
   
   
-  ## Genomic intervals represented by each
-  ## normalized gene-body bin
-  f1 <- (
-    0:(body_bins - 1)
-  ) / body_bins
-  
-  f2 <- (
-    1:body_bins
-  ) / body_bins
-  
-  
-  if(s == "+") {
-    
-    body_start <- floor(
-      gs +
-        (ge - gs) * f1
-    )
-    
-    body_end <- floor(
-      gs +
-        (ge - gs) * f2
-    ) - 1
-    
-  } else {
-    
-    body_start <- floor(
-      ge -
-        (ge - gs) * f2
-    ) + 1
-    
-    body_end <- floor(
-      ge -
-        (ge - gs) * f1
-    )
-  }
-  
-  ## Prevent zero-width intervals
-  body_end <- pmax(
-    body_end,
-    body_start
-  )
-  
-  body_width <- (
-    body_end -
-      body_start +
-      1
-  )
-  
-  ## Expected Mu insertions for each body bin
-  body_expected <- Mu_density *
-    body_width
-  
-  body_FE <- body_counts /
-    body_expected
-  
-  
-  ##########################################################
+  ############################################################
   ## DOWNSTREAM
-  ##########################################################
-  
-  relative_TTS_i <- if(s == "+") {
-    mu_i - ge
-  } else {
-    gs - mu_i
-  }
+  ############################################################
   
   down_idx <- (
-    relative_TTS_i >= 0 &
-      relative_TTS_i < flank
+    relative_TTS > 0 &
+      relative_TTS <= flank
   )
-  
-  down_counts <- integer(n_flank)
   
   if(any(down_idx)) {
     
-    down_bins <- floor(
-      relative_TTS_i[down_idx] /
-        flank_bin
-    ) + 1
-    
-    down_bins <- pmin(
-      pmax(
-        down_bins,
-        1
-      ),
-      n_flank
-    )
-    
-    down_counts <- tabulate(
-      down_bins,
-      nbins = n_flank
-    )
+    bin_idx[down_idx] <-
+      n_flank +
+      body_bins +
+      floor(
+        (relative_TTS[down_idx] - 1) /
+          flank_bin
+      ) + 1
   }
   
-  ## Expected insertions in each downstream bin
-  down_expected <- Mu_density *
+  
+  ############################################################
+  ## COUNT INSERTIONS PER GENE / BIN
+  ############################################################
+  
+  keep <- !is.na(bin_idx)
+  
+  linear_idx <-
+    (
+      gene_idx[keep] - 1
+    ) *
+    n_bins +
+    bin_idx[keep]
+  
+  
+  Mu_counts <- tabulate(
+    linear_idx,
+    nbins =
+      length(Genes) *
+      n_bins
+  )
+  
+  
+  Mu_counts <- matrix(
+    Mu_counts,
+    nrow = length(Genes),
+    ncol = n_bins,
+    byrow = TRUE
+  )
+  
+  
+  ############################################################
+  ## EXPECTED MU DENSITY FOR EACH BIN
+  ############################################################
+  
+  Mu_expected <- matrix(
+    NA_real_,
+    nrow = length(Genes),
+    ncol = n_bins
+  )
+  
+  
+  ############################################################
+  ## FLANK EXPECTED COUNTS
+  ############################################################
+  
+  Mu_expected[, seq_len(n_flank)] <-
+    Mu_density *
     flank_bin
   
-  down_FE <- down_counts /
-    down_expected
+  Mu_expected[,
+              (
+                n_flank +
+                  body_bins +
+                  seq_len(n_flank)
+              )
+  ] <-
+    Mu_density *
+    flank_bin
   
   
-  ##########################################################
-  ## COMBINE
-  ##########################################################
+  ############################################################
+  ## BODY EXPECTED COUNTS
+  ############################################################
   
-  Mu_profiles[i, ] <- c(
-    up_FE,
-    body_FE,
-    down_FE
+  body_widths <- matrix(
+    NA_real_,
+    nrow = length(Genes),
+    ncol = body_bins
   )
-}
-
-
-############################################################
-## AVERAGE FE ACROSS GENES
-############################################################
-
-Mu_profile <- colMeans(
-  Mu_profiles,
-  na.rm = TRUE
-)
-
-############################################################
-## X AXIS
-############################################################
-
-x_up <- seq(
-  -flank + flank_bin / 2,
-  -flank_bin / 2,
-  by = flank_bin
-)
-
-x_body <- seq(
-  0,
-  flank,
-  length.out = body_bins
-)
-
-x_down <- seq(
-  flank + flank_bin / 2,
-  2 * flank - flank_bin / 2,
-  by = flank_bin
-)
-
-x <- c(
-  x_up,
-  x_body,
-  x_down
-)
-
-
-############################################################
-## COMMON Y AXIS
-############################################################
-
-ymax <- ceiling(
-  max(
-    c(
-      Leaf_metagene,
-      Endo_metagene,
-      Mu_profile
-    ),
+  
+  
+  for(s in c("+", "-")) {
+    
+    keep_gene <- (
+      as.character(
+        strand(Genes)
+      ) == s
+    )
+    
+    if(!any(keep_gene))
+      next
+    
+    gs <- start(
+      Genes[keep_gene]
+    )
+    
+    ge <- end(
+      Genes[keep_gene]
+    )
+    
+    f1 <- (
+      0:(body_bins - 1)
+    ) / body_bins
+    
+    f2 <- (
+      1:body_bins
+    ) / body_bins
+    
+    
+    if(s == "+") {
+      
+      body_start <- outer(
+        gs,
+        f1,
+        function(x, f)
+          floor(
+            x +
+              (ge - x) * f
+          )
+      )
+      
+      body_end <- outer(
+        gs,
+        f2,
+        function(x, f)
+          floor(
+            x +
+              (ge - x) * f
+          ) - 1
+      )
+      
+    } else {
+      
+      body_start <- outer(
+        ge,
+        f2,
+        function(x, f)
+          floor(
+            x -
+              (x - gs) * f
+          ) + 1
+      )
+      
+      body_end <- outer(
+        ge,
+        f1,
+        function(x, f)
+          floor(
+            x -
+              (x - gs) * f
+          )
+      )
+    }
+    
+    
+    body_end <- pmax(
+      body_end,
+      body_start
+    )
+    
+    ## make the last body bin end exactly at the TTS
+    if (s == "+") body_end[, body_bins]   <- ge
+    if (s == "-") body_start[, body_bins] <- gs
+    
+    body_widths[keep_gene, ] <-
+      body_end -
+      body_start +
+      1
+  }
+  
+  
+  Mu_expected[,
+              (
+                n_flank +
+                  seq_len(body_bins)
+              )
+  ] <-
+    Mu_density *
+    body_widths
+  
+  
+  ############################################################
+  ## MU RELATIVE DENSITY
+  ############################################################
+  
+  ## Calculate density for each gene/bin first,
+  ## then average across genes.
+  
+  Mu_profiles <-
+    Mu_counts /
+    Mu_expected
+  
+  
+  Mu_profile <- colMeans(
+    Mu_profiles,
     na.rm = TRUE
   )
-)
-
-
-############################################################
-## PLOT
-############################################################
-
-plot(
-  x,
-  Leaf_metagene,
-  type = "l",
-  lwd = 2,
-  col = "#73b47c",
-  xlab = "Position relative to TSS / normalized gene body",
-  ylab = "Fold enrichment",
-  main = "ATAC accessibility and Mu insertions across genes",
-  xaxt = "n",
-  ylim = c(0, ymax)
-)
-
-
-############################################################
-## ENDOSPERM ATAC
-############################################################
-
-lines(
-  x,
-  Endo_metagene,
-  lwd = 2,
-  col = "#67536c"
-)
-
-
-############################################################
-## MU
-############################################################
-
-lines(
-  x,
-  Mu_profile,
-  lwd = 2,
-  col = "black"
-)
-
-
-############################################################
-## GENOME-WIDE AVERAGE
-############################################################
-
-abline(
-  h = 1,
-  col = "gray50",
-  lty = 2,
-  lwd = 1
-)
-
-
-############################################################
-## X AXIS
-############################################################
-
-axis(
-  side = 1,
-  at = c(
-    -4000,
-    0,
-    2000,
-    4000,
-    6000,
-    8000
-  ),
-  labels = c(
-    "-4 kb",
-    "TSS",
-    "50% gene",
-    "TTS",
-    "+2 kb",
-    "+4 kb"
+  
+  
+  ############################################################
+  ## X AXIS
+  ############################################################
+  
+  x_up <- seq(
+    -flank +
+      flank_bin / 2,
+    -flank_bin / 2,
+    by = flank_bin
   )
+  
+  x_body <- (
+    (seq_len(body_bins) - 0.5) / body_bins
+  ) * flank
+  
+  x_down <- seq(
+    flank +
+      flank_bin / 2,
+    2 * flank -
+      flank_bin / 2,
+    by = flank_bin
+  )
+  
+  x <- c(
+    x_up,
+    x_body,
+    x_down
+  )
+  
+  
+  ############################################################
+  ## COLORS
+  ############################################################
+  
+  if(is.null(signal_cols)) {
+    
+    signal_cols <- grDevices::rainbow(
+      length(signals)
+    )
+    
+    names(signal_cols) <-
+      names(signals)
+  }
+  
+  
+  ############################################################
+  ## Y LIMIT
+  ############################################################
+  
+  ymax <- ceiling(
+    max(
+      c(
+        unlist(profiles),
+        Mu_profile
+      ),
+      na.rm = TRUE
+    )
+  )
+  
+  
+  ############################################################
+  ## PLOT
+  ############################################################
+  
+  first_profile <- profiles[[1]]
+  
+  plot(
+    x,
+    first_profile,
+    type = "l",
+    lwd = 2,
+    col = signal_cols[1],
+    xlab =
+      "Position relative to TSS / normalized gene body",
+    ylab = "Relative enrichment",
+    main = main,
+    xaxt = "n",
+    ylim = c(0, ymax)
+  )
+  
+  
+  ## Remaining signal tracks
+  if(length(profiles) > 1) {
+    
+    for(i in 2:length(profiles)) {
+      
+      lines(
+        x,
+        profiles[[i]],
+        lwd = 2,
+        col = signal_cols[i]
+      )
+    }
+  }
+  
+  
+  ## Mu
+  lines(
+    x,
+    Mu_profile,
+    lwd = 2,
+    col = mu_col
+  )
+  
+  
+  ############################################################
+  ## GENOME-WIDE AVERAGE
+  ############################################################
+  
+  abline(
+    h = 1,
+    col = "gray50",
+    lty = 2,
+    lwd = 1
+  )
+  
+  
+  ############################################################
+  ## X AXIS
+  ############################################################
+  
+  axis(
+    side = 1,
+    at = c(
+      -4000,
+      0,
+      2000,
+      4000,
+      6000,
+      8000
+    ),
+    labels = c(
+      "-4 kb",
+      "TSS",
+      "50% gene",
+      "TTS",
+      "+2 kb",
+      "+4 kb"
+    )
+  )
+  
+  
+  ############################################################
+  ## TSS / TTS
+  ############################################################
+  
+  abline(
+    v = 0,
+    col = "black",
+    lwd = 1.5
+  )
+  
+  abline(
+    v = 4000,
+    col = "black",
+    lwd = 1.5,
+    lty = 2
+  )
+  
+  
+  ############################################################
+  ## LEGEND
+  ############################################################
+  
+  legend(
+    "topright",
+    legend = c(
+      names(signals),
+      "Mu insertions"
+    ),
+    col = c(
+      signal_cols,
+      mu_col
+    ),
+    lwd = 2,
+    bty = "n"
+  )
+  
+  
+  ############################################################
+  ## RETURN DATA
+  ############################################################
+  
+  invisible(
+    list(
+      x = x,
+      profiles = profiles,
+      Mu_profile = Mu_profile,
+      genome_mean = lapply(
+        signals,
+        get_genome_mean
+      ),
+      Mu_density = Mu_density
+    )
+  )
+}
+Genes <- B73Genome[
+  B73Genome$type == "gene" &
+    as.character(seqnames(B73Genome)) %in% main_chr &
+    as.character(strand(B73Genome)) %in% c("+", "-")
+]
+
+Genes <- Genes[
+  width(Genes) >= body_bins +1
+]
+
+valid_genes <- mapply(
+  function(chr, s, e) {
+    chr %in% names(covL) &&
+      s - flank >= 1 &&
+      e + flank <= length(covL[[chr]])
+  },
+  as.character(seqnames(Genes)),
+  start(Genes),
+  end(Genes)
 )
 
-
-############################################################
-## TSS / TTS LINES
-############################################################
-
-abline(
-  v = 0,
-  col = "black",
-  lwd = 1.5
-)
-
-abline(
-  v = 4000,
-  col = "black",
-  lwd = 1.5,
-  lty = 2
-)
+Genes <- Genes[valid_genes]
 
 
-############################################################
-## LEGEND
-############################################################
-
-legend(
-  "topright",
-  legend = c(
-    "Leaf ATAC",
-    "Endosperm ATAC",
-    "Mu insertions"
+meta <- plot_metagene_density(
+  Genes = Genes,
+  MuGR = MuGR,
+  
+  signals = list(
+    Leaf_ATAC = covL,
+    Endosperm_ATAC = covE,
+    Leaf_H3K36me3 = covL_K36,
+    Endosperm_H3K36me3 = covE_K36
   ),
-  col = c(
-    "#73b47c",
-    "#67536c",
-    "black"
+  
+  EffectiveGenomeSize = EffectiveGenomeSize,
+  
+  signal_cols = c(
+    Leaf_ATAC = "#73b47c",
+    Endosperm_ATAC = "#67536c",
+    Leaf_H3K36me3 = "#b8a64b",
+    Endosperm_H3K36me3 = "#8b6f47"
   ),
-  lwd = 2,
-  bty = "n"
+  
+  main = "Relative enrichment across genes"
 )
 
